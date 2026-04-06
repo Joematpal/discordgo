@@ -216,6 +216,31 @@ func (d *DAVESession) EncryptFrame(opusData []byte) ([]byte, error) {
 	return encrypted, nil
 }
 
+// DecryptFrame decrypts a DAVE E2E-encrypted frame from the given sender userID.
+// Returns data unchanged when DAVE is not yet active (safe to call unconditionally).
+func (d *DAVESession) DecryptFrame(userID string, data []byte) ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !d.active || d.exporterSecret == nil {
+		return data, nil
+	}
+
+	userIDNum, err := strconv.ParseUint(userID, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parsing user ID %q: %w", userID, err)
+	}
+	context := make([]byte, 8)
+	binary.LittleEndian.PutUint64(context, userIDNum)
+
+	baseSecret, err := mlsExport(d.exporterSecret, daveExportLabel, context, daveKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("exporting base secret for %s: %w", userID, err)
+	}
+
+	return decryptSecureFrame(baseSecret, data)
+}
+
 func (d *DAVESession) IsActive() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

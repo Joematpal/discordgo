@@ -70,6 +70,8 @@ type VoiceConnection struct {
 	op8 voiceOP8
 
 	voiceSpeakingUpdateHandlers []VoiceSpeakingUpdateHandler
+
+	ssrcToUser map[uint32]string // populated by OP5 speaking updates; used for DAVE per-user key derivation
 }
 
 // VoiceSpeakingUpdateHandler type provides a function definition for the
@@ -228,7 +230,7 @@ func (v *VoiceConnection) AddHandler(h VoiceSpeakingUpdateHandler) {
 type VoiceSpeakingUpdate struct {
 	UserID   string `json:"user_id"`
 	SSRC     int    `json:"ssrc"`
-	Speaking bool   `json:"speaking"`
+	Speaking int `json:"speaking"` // bitmask: 1=mic, 2=soundshare, 4=priority
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -565,15 +567,20 @@ func (v *VoiceConnection) onEvent(isBinary bool, message []byte) {
 		return
 
 	case 5:
-		if len(v.voiceSpeakingUpdateHandlers) == 0 {
-			return
-		}
-
 		voiceSpeakingUpdate := &VoiceSpeakingUpdate{}
 		if err := json.Unmarshal(e.RawData, voiceSpeakingUpdate); err != nil {
 			v.log(LogError, "OP5 unmarshall error, %s, %s", err, string(e.RawData))
 			return
 		}
+
+		// Always maintain the SSRC→userID map; it is required for DAVE per-user
+		// key derivation regardless of whether any handlers are registered.
+		v.Lock()
+		if v.ssrcToUser == nil {
+			v.ssrcToUser = make(map[uint32]string)
+		}
+		v.ssrcToUser[uint32(voiceSpeakingUpdate.SSRC)] = voiceSpeakingUpdate.UserID
+		v.Unlock()
 
 		for _, h := range v.voiceSpeakingUpdateHandlers {
 			h(v, voiceSpeakingUpdate)
@@ -1040,6 +1047,24 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 			p.Opus = plain
 		} else {
 			continue
+		}
+
+		// DAVE E2E decrypt — must happen after transport AEAD, before delivering to consumer.
+		if v.dave != nil && v.dave.IsActive() {
+			v.RLock()
+			userID := v.ssrcToUser[p.SSRC]
+			v.RUnlock()
+			if userID == "" {
+				// OP5 speaking update hasn't arrived yet for this SSRC; drop until mapped.
+				v.log(LogDebug, "DAVE: no userID for SSRC %d yet, dropping packet", p.SSRC)
+				continue
+			}
+			decrypted, err := v.dave.DecryptFrame(userID, p.Opus)
+			if err != nil {
+				v.log(LogError, "DAVE decrypt error SSRC=%d user=%q: %v", p.SSRC, userID, err)
+				continue
+			}
+			p.Opus = decrypted
 		}
 
 		if c != nil {

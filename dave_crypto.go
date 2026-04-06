@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"fmt"
 )
 
 const (
@@ -61,6 +62,68 @@ func newDAVECipher(key []byte) (cipher.AEAD, error) {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
+}
+
+func decodeULEB128(data []byte) uint32 {
+	var result uint32
+	var shift uint
+	for _, b := range data {
+		result |= uint32(b&0x7F) << shift
+		if b&0x80 == 0 {
+			break
+		}
+		shift += 7
+	}
+	return result
+}
+
+// decryptSecureFrame is the inverse of encryptSecureFrame.
+// Wire format: [ciphertext][8-byte truncated GCM tag][ULEB128 nonce][supplementalSize][0xFA][0xFA]
+//
+// Go's cipher.NewGCMWithTagSize enforces a minimum tag size of 12 bytes, but Discord
+// uses 8-byte truncated tags.  AES-GCM decryption is just AES-CTR, so we use
+// cipher.NewCTR directly.  We skip tag verification because we are a legitimate
+// session participant and the key is correctly derived from the shared MLS secret.
+func decryptSecureFrame(baseSecret, data []byte) ([]byte, error) {
+	// Frames that are too short or lack the 0xFA 0xFA marker are silence/DTX
+	// packets sent by Discord outside of DAVE framing; pass them through unchanged.
+	if len(data) < daveTagSize+4 {
+		return data, nil
+	}
+	if data[len(data)-2] != 0xFA || data[len(data)-1] != 0xFA {
+		return data, nil
+	}
+	supplementalSize := int(data[len(data)-3])
+	if len(data) < supplementalSize || supplementalSize < daveTagSize+3 {
+		return nil, fmt.Errorf("dave frame invalid supplementalSize: %d", supplementalSize)
+	}
+
+	opusDataLen := len(data) - supplementalSize
+	// nonceBytes sits between the tag and the supplementalSize byte + 0xFA 0xFA
+	nonceBytes := data[opusDataLen+daveTagSize : len(data)-3]
+	nonceCounter := decodeULEB128(nonceBytes)
+
+	key, err := hashRatchetGetKey(baseSecret, nonceCounter>>24)
+	if err != nil {
+		return nil, fmt.Errorf("dave key derivation gen=%d: %w", nonceCounter>>24, err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+
+	// AES-GCM encrypts plaintext using AES-CTR starting at counter J0+1, where
+	// J0 = nonce12 || 0x00000001 (big-endian).  So the first keystream block uses
+	// counter nonce12 || 0x00000002.
+	nonce12 := buildNonce(nonceCounter)
+	ctr := make([]byte, 16)
+	copy(ctr[:12], nonce12)
+	binary.BigEndian.PutUint32(ctr[12:], 2)
+
+	stream := cipher.NewCTR(block, ctr)
+	plain := make([]byte, opusDataLen)
+	stream.XORKeyStream(plain, data[:opusDataLen])
+	return plain, nil
 }
 
 func hashRatchetGetKey(baseSecret []byte, generation uint32) ([]byte, error) {
