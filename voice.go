@@ -230,7 +230,7 @@ func (v *VoiceConnection) AddHandler(h VoiceSpeakingUpdateHandler) {
 type VoiceSpeakingUpdate struct {
 	UserID   string `json:"user_id"`
 	SSRC     int    `json:"ssrc"`
-	Speaking int `json:"speaking"` // bitmask: 1=mic, 2=soundshare, 4=priority
+	Speaking int    `json:"speaking"` // bitmask: 1=mic, 2=soundshare, 4=priority
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -586,6 +586,42 @@ func (v *VoiceConnection) onEvent(isBinary bool, message []byte) {
 			h(v, voiceSpeakingUpdate)
 		}
 
+	case 12: // CLIENT_CONNECT — fires when a user joins the voice channel
+		var data struct {
+			UserID    string `json:"user_id"`
+			AudioSSRC uint32 `json:"audio_ssrc"`
+		}
+		if err := json.Unmarshal(e.RawData, &data); err != nil {
+			v.log(LogError, "OP12 unmarshal error, %s, %s", err, string(e.RawData))
+			return
+		}
+		v.Lock()
+		if v.ssrcToUser == nil {
+			v.ssrcToUser = make(map[uint32]string)
+		}
+		v.ssrcToUser[data.AudioSSRC] = data.UserID
+		v.Unlock()
+		v.log(LogDebug, "OP12 client connect: user=%s ssrc=%d", data.UserID, data.AudioSSRC)
+
+		// Fire speaking update handlers so consumers get the mapping
+		for _, h := range v.voiceSpeakingUpdateHandlers {
+			h(v, &VoiceSpeakingUpdate{
+				UserID:   data.UserID,
+				SSRC:     int(data.AudioSSRC),
+				Speaking: 0,
+			})
+		}
+
+	case 13: // CLIENT_DISCONNECT
+		var data struct {
+			UserID string `json:"user_id"`
+		}
+		if err := json.Unmarshal(e.RawData, &data); err != nil {
+			v.log(LogError, "OP13 unmarshal error, %s, %s", err, string(e.RawData))
+			return
+		}
+		v.log(LogDebug, "OP13 client disconnect: user=%s", data.UserID)
+
 	case 21: // DAVE prepare_transition
 		v.handleDAVEPrepareTransition(e.RawData)
 		return
@@ -607,9 +643,18 @@ func (v *VoiceConnection) onEvent(isBinary bool, message []byte) {
 
 	default:
 		v.log(LogDebug, "unknown voice operation, %d, %s", e.Operation, string(e.RawData))
+		return
 	}
 
-	return
+}
+
+func (v *VoiceConnection) GetSSRCToUser() map[uint32]string {
+	v.Lock()
+	if v.ssrcToUser == nil {
+		v.ssrcToUser = make(map[uint32]string)
+	}
+	defer v.Unlock()
+	return v.ssrcToUser
 }
 
 type voiceHeartbeatOp struct {
@@ -1059,10 +1104,14 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 				v.log(LogDebug, "DAVE: no userID for SSRC %d yet, dropping packet", p.SSRC)
 				continue
 			}
+			hasDaveFraming := len(p.Opus) >= 12 && p.Opus[len(p.Opus)-2] == 0xFA && p.Opus[len(p.Opus)-1] == 0xFA
 			decrypted, err := v.dave.DecryptFrame(userID, p.Opus)
 			if err != nil {
 				v.log(LogError, "DAVE decrypt error SSRC=%d user=%q: %v", p.SSRC, userID, err)
 				continue
+			}
+			if p.Sequence%500 == 0 {
+				v.log(LogInformational, "DAVE packet SSRC=%d user=%s daveFramed=%v inLen=%d outLen=%d", p.SSRC, userID, hasDaveFraming, len(p.Opus), len(decrypted))
 			}
 			p.Opus = decrypted
 		}
@@ -1195,6 +1244,7 @@ func (v *VoiceConnection) handleDAVEBinary(message []byte) {
 		}
 		v.sendDAVEKeyPackageBinary(kpData)
 		v.sendDAVEInvalidCommitWelcome(transitionID)
+		v.log(LogInformational, "DAVE sent invalid_commit_welcome, awaiting re-Welcome")
 
 	case 30:
 		if len(payload) < 2 {
